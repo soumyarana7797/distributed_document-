@@ -1,0 +1,186 @@
+version: '3.8'
+
+services:
+  # PostgreSQL - Primary metadata store
+  postgres:
+    image: postgres:15-alpine
+    container_name: docsearch-postgres
+    environment:
+      POSTGRES_DB: docsearch
+      POSTGRES_USER: docsearch
+      POSTGRES_PASSWORD: docsearch_dev
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./scripts/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U docsearch -d docsearch"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - docsearch-network
+
+  # Elasticsearch - Search engine
+  elasticsearch:
+    image: docker.elastic.co/elasticsearch/elasticsearch:8.11.0
+    container_name: docsearch-elasticsearch
+    environment:
+      - discovery.type=single-node
+      - xpack.security.enabled=false
+      - "ES_JAVA_OPTS=-Xms512m -Xmx512m"
+      - indices.memory.index_buffer_size=10%
+    ports:
+      - "9200:9200"
+      - "9300:9300"
+    volumes:
+      - elasticsearch_data:/usr/share/elasticsearch/data
+    healthcheck:
+      test: ["CMD-SHELL", "curl -f http://localhost:9200/_cluster/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - docsearch-network
+
+  # Redis - Cache & Rate limiting
+  redis:
+    image: redis:7-alpine
+    container_name: docsearch-redis
+    command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - docsearch-network
+
+  # RabbitMQ - Message queue for async operations
+  rabbitmq:
+    image: rabbitmq:3.12-management-alpine
+    container_name: docsearch-rabbitmq
+    environment:
+      RABBITMQ_DEFAULT_USER: docsearch
+      RABBITMQ_DEFAULT_PASS: docsearch_dev
+    ports:
+      - "5672:5672"
+      - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "check_running"]
+      interval: 30s
+      timeout: 10s
+      retries: 5
+    networks:
+      - docsearch-network
+
+  # API Service - FastAPI application
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: docsearch-api
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://docsearch:docsearch_dev@postgres:5432/docsearch
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - REDIS_URL=redis://redis:6379/0
+      - RABBITMQ_URL=amqp://docsearch:docsearch_dev@rabbitmq:5672/
+      - API_HOST=0.0.0.0
+      - API_PORT=8000
+      - LOG_LEVEL=INFO
+      - RATE_LIMIT_REQUESTS=100
+      - RATE_LIMIT_WINDOW=60
+      - CACHE_TTL_SEARCH=60
+      - CACHE_TTL_DOCUMENT=300
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    volumes:
+      - ./app:/app/app
+    networks:
+      - docsearch-network
+    deploy:
+      resources:
+        limits:
+          cpus: '1'
+          memory: 1G
+
+  # Indexer Worker - Processes indexing queue
+  indexer:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: docsearch-indexer
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://docsearch:docsearch_dev@postgres:5432/docsearch
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - RABBITMQ_URL=amqp://docsearch:docsearch_dev@rabbitmq:5672/
+      - LOG_LEVEL=INFO
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - docsearch-network
+    deploy:
+      replicas: 2
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 512M
+
+  # Deletion Worker - Processes deletion queue
+  deleter:
+    build:
+      context: .
+      dockerfile: Dockerfile.worker
+    container_name: docsearch-deleter
+    environment:
+      - DATABASE_URL=postgresql+asyncpg://docsearch:docsearch_dev@postgres:5432/docsearch
+      - ELASTICSEARCH_URL=http://elasticsearch:9200
+      - RABBITMQ_URL=amqp://docsearch:docsearch_dev@rabbitmq:5672/
+      - LOG_LEVEL=INFO
+      - WORKER_TYPE=deleter
+    depends_on:
+      postgres:
+        condition: service_healthy
+      elasticsearch:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+    networks:
+      - docsearch-network
+    deploy:
+      replicas: 1
+      resources:
+        limits:
+          cpus: '0.5'
+          memory: 256M
+
+volumes:
+  postgres_data:
+  elasticsearch_data:
+  redis_data:
+  rabbitmq_data:
+
+networks:
+  docsearch-network:
+    driver: bridge
